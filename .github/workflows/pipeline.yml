@@ -1,0 +1,162 @@
+# Pipeline diario de Playus. Va en este repo público, y no en el privado, porque aquí los minutos de Actions son
+# gratis (el 29-11-2026 se acabaron los 2000 del mes del privado). El código es el del repo privado
+# niniworldchampionship/playus (deploy key de solo lectura: secret PLAYUS_CLAVE). data/ vive en Google Drive
+# (drive:playus/data): se baja al empezar y se sube al terminar. Secrets: ENV_FILE (el .env de Telegram) y
+# RCLONE_PIPELINE (rclone.conf con el remoto "drive" que puede escribir; RCLONE_CONF es el de solo lectura de la web).
+# Los logs de un repo público los ve cualquiera: cada valor de los secrets se oculta (::add-mask::) antes de nada.
+# Solo se lanza programado o a mano, nunca desde pull requests, así que los secrets no salen de aquí.
+name: Pipeline
+
+on:
+  schedule:
+    # Lo lanza a su hora el Worker de Cloudflare (despliegue/disparador del repo privado: 8:15 y 8:45 en Madrid).
+    # Este schedule es solo la red por si el Worker falla: uno al día (`cron` solo procesa una vez al día).
+    - cron: "45 7 * * *"
+  workflow_dispatch:
+    inputs:
+      comando:
+        description: 'Comando de playus (p. ej. cron, pipeline --repetir --sin-telegram, telegram all, scouting "Nombre")'
+        default: cron
+        required: true
+      rama:
+        description: Rama del código de playus
+        default: master
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: playus
+  cancel-in-progress: false
+
+env:
+  TZ: Europe/Madrid
+  PYTHONUNBUFFERED: "1"
+  REMOTO: drive:playus
+  # Un desempate sin voto deja de esperar a los 20 min (playus.telegram): la encuesta queda pendiente y la siguiente
+  # ejecución recoge el voto.
+  ESPERA_DESEMPATE_MIN: "20"
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60  # un día normal tarda ~25 min; los desempates esperan como mucho 20 (ESPERA_DESEMPATE_MIN)
+    permissions:
+      actions: write  # para lanzar la web al terminar
+    steps:
+      - name: Ocultar los secrets en los logs
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
+        run: |
+          printf '%s\n' "$ENV_FILE" | sed -n 's/^[A-Za-z_][A-Za-z0-9_]*=//p' | tr -d "\"'" | while read -r v; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+          printf '%s\n' "$RCLONE_CONF" | sed -n -E 's/^(client_id|client_secret|token|root_folder_id) = //p' |
+            while read -r v; do
+              if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+            done
+          printf '%s\n' "$RCLONE_CONF" | grep -o '"[a-z_]*_token":"[^"]*"' | cut -d'"' -f4 | while read -r v; do
+            echo "::add-mask::$v"
+          done
+
+      - name: Comprobar hora
+        id: hora
+        run: |
+          if [ "${{ github.event_name }}" = schedule ] && [ "$(date +%H)" -lt 8 ]; then
+            echo "Antes de las 8 en Madrid ($(date +%H:%M)), se salta."
+            echo "seguir=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "seguir=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Código de playus
+        if: steps.hora.outputs.seguir == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: niniworldchampionship/playus
+          ref: ${{ inputs.rama || 'master' }}
+          ssh-key: ${{ secrets.PLAYUS_CLAVE }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        if: steps.hora.outputs.seguir == 'true'
+        with:
+          version: "0.12.1"
+          enable-cache: true
+
+      - name: Caché de Firefox (Playwright)
+        if: steps.hora.outputs.seguir == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('uv.lock') }}
+
+      - name: Dependencias
+        if: steps.hora.outputs.seguir == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-core fonts-noto-color-emoji
+          # rclone en versión fija, comprobada con su sha256 (ve el token de Drive: nunca el script de instalación sin fijar)
+          curl -fsSL -o /tmp/rclone.zip https://github.com/rclone/rclone/releases/download/v1.75.2/rclone-v1.75.2-linux-amd64.zip
+          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  /tmp/rclone.zip" | sha256sum -c --quiet
+          unzip -q -j /tmp/rclone.zip "*/rclone" -d /tmp/rclone && sudo install -m 755 /tmp/rclone/rclone /usr/local/bin/rclone
+          uv sync --frozen
+          uv run playwright install --with-deps firefox
+
+      - name: Credenciales
+        if: steps.hora.outputs.seguir == 'true'
+        env:
+          ENV_FILE: ${{ secrets.ENV_FILE }}
+          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
+        run: |
+          (umask 077 && printf '%s\n' "$ENV_FILE" > .env)
+          mkdir -p ~/.config/rclone
+          (umask 077 && printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf)
+
+      - name: Bajar data/ de Drive
+        id: bajar
+        if: steps.hora.outputs.seguir == 'true'
+        run: |
+          rclone copy "$REMOTO/data" data --transfers 16 --fast-list
+          test -f data/estado/config.json  # sin estado no se sigue (ni se sube nada luego)
+
+      - name: Ejecutar
+        if: steps.hora.outputs.seguir == 'true'
+        env:
+          COMANDO: ${{ inputs.comando || 'cron' }}
+        run: eval "uv run python -m playus $COMANDO"
+
+      - name: Subir data/ a Drive
+        if: always() && steps.bajar.outcome == 'success'
+        run: |
+          # Las imágenes se regeneran en un momento: se sobrescriben sin guardar copia
+          rclone sync data/output "$REMOTO/data/output" --transfers 16 --fast-list
+          # Del resto, lo que se borra o se sobrescribe va a historial/ (se guarda 14 días)
+          rclone sync data "$REMOTO/data" --transfers 16 --fast-list --exclude "/output/**" \
+            --backup-dir "$REMOTO/historial/$(date +%Y-%m-%d_%H%M)"
+          limite=$(date -d "14 days ago" +%Y-%m-%d)
+          for d in $(rclone lsf --dirs-only "$REMOTO/historial"); do
+            if [[ "${d:0:10}" < "$limite" ]]; then rclone purge "$REMOTO/historial/$d"; fi
+          done
+
+      - name: Avisar a la web
+        # La web (este mismo repo) se reconstruye ya, sin esperar a su comprobación de cada media hora, y solo si
+        # los datos de Drive han cambiado. Si falla no pasa nada: la web sigue con sus comprobaciones.
+        if: success() && steps.hora.outputs.seguir == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run web.yml --repo "$GITHUB_REPOSITORY" --ref main -f rama=master -f solo_si_cambia=true
+
+      - name: Avisar del fallo por Telegram
+        if: failure()
+        run: |
+          set -a; . ./.env; set +a
+          curl -s "https://api.telegram.org/bot${API_HTTP_TELEGRAM}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" \
+            -d text="❌ Pipeline de Playus fallido: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > /dev/null
+
+      - name: Borrar las credenciales
+        if: always()
+        run: rm -f .env ~/.config/rclone/rclone.conf

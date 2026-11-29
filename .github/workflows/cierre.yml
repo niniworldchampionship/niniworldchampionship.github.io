@@ -1,0 +1,80 @@
+# Guarda el documento de la API de antes y de después del cierre del juego del día (la 01:00 UTC). La API solo
+# guarda la mejor marca de cada uno: si alguien la mejora fuera de tiempo (el dado del día siguiente), su mejor
+# marca a tiempo ya solo está en el documento de las 01:10 UTC (o, si la mejoró antes de las 01:10, en el de las
+# 00:10). El pipeline de las 8:15 los usa (`api.resultados_a_tiempo`). Solo sube data/raw/api/season_*/horas/.
+# Va en este repo público por los minutos gratis, como el pipeline (código del privado con PLAYUS_CLAVE; Drive con
+# RCLONE_PIPELINE, que puede escribir, y sus valores ocultos en los logs). Nunca desde pull requests.
+name: Cierre
+
+on:
+  # Lo lanza a su hora el Worker de Cloudflare (despliegue/disparador del repo privado: 00:30, 01:20 y 01:50 UTC, los
+  # documentos de las 00:10 y las 01:10). Este schedule es solo la red por si el Worker falla.
+  schedule:
+    - cron: "50 1 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: playus  # nunca a la vez que el pipeline: su subida final borraría lo que se suba mientras
+  cancel-in-progress: false
+
+env:
+  REMOTO: drive:playus
+
+jobs:
+  foto:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Ocultar los secrets en los logs
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
+        run: |
+          printf '%s\n' "$RCLONE_CONF" | sed -n -E 's/^(client_id|client_secret|token|root_folder_id) = //p' |
+            while read -r v; do
+              if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+            done
+          printf '%s\n' "$RCLONE_CONF" | grep -o '"[a-z_]*_token":"[^"]*"' | cut -d'"' -f4 | while read -r v; do
+            echo "::add-mask::$v"
+          done
+
+      - name: Código de playus
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: niniworldchampionship/playus
+          ref: master
+          ssh-key: ${{ secrets.PLAYUS_CLAVE }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          version: "0.12.1"
+          enable-cache: true
+
+      - name: Dependencias
+        run: |
+          # rclone en versión fija, comprobada con su sha256 (ve el token de Drive: nunca el script de instalación sin fijar)
+          curl -fsSL -o /tmp/rclone.zip https://github.com/rclone/rclone/releases/download/v1.75.2/rclone-v1.75.2-linux-amd64.zip
+          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  /tmp/rclone.zip" | sha256sum -c --quiet
+          unzip -q -j /tmp/rclone.zip "*/rclone" -d /tmp/rclone && sudo install -m 755 /tmp/rclone/rclone /usr/local/bin/rclone
+          uv sync --frozen --no-dev
+
+      - name: Credenciales
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
+        run: |
+          mkdir -p ~/.config/rclone
+          (umask 077 && printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf)
+
+      - name: Guardar el documento de ahora
+        run: |
+          rclone copyto "$REMOTO/data/estado/config.json" data/estado/config.json
+          uv run python -m playus foto
+
+      - name: Subirlo a Drive
+        run: rclone copy data/raw/api "$REMOTO/data/raw/api" --include "/season_*/horas/**"
+
+      - name: Borrar las credenciales
+        if: always()
+        run: rm -f ~/.config/rclone/rclone.conf
