@@ -13,12 +13,10 @@ on:
     # Las mismas expresiones que playus.web.despliegue (que decide si hace falta construir)
     - cron: "10 1 * * *"       # 01:10 UTC, justo después de cerrar el juego: la web provisional del día
     - cron: "40 1 * * *"       # de red: solo si la de las 01:10 no ha publicado
-    # Comprobaciones: solo si la API ha sacado un documento nuevo (uno cada hora: el juego en curso) o si los datos
-    # de Drive han cambiado. Cada hora y, tras el pipeline oficial (8:15 en Madrid), cada 10 min de 06:00 a
-    # 09:00 UTC y cada 30 hasta las 12:00 (desempates largos, lanzadas a mano)
-    - cron: "*/10 6-8 * * *"
-    - cron: "*/30 9-11 * * *"
-    - cron: "15 0,2-23 * * *"
+    # Comprobaciones cada 10 min (salvo de 01:00 a 02:00 UTC, la noche): solo si hay código nuevo en master (sin
+    # contar docs ni pruebas), si la API ha sacado un documento nuevo (uno cada hora, a los :10: el juego en curso) o
+    # si los datos de Drive han cambiado. Una que no construye tarda ~30 s y en un repo público no cuesta nada
+    - cron: "*/10 0,2-23 * * *"
   workflow_dispatch:
     inputs:
       rama:
@@ -56,6 +54,7 @@ jobs:
       publicar: ${{ steps.decidir.outputs.construir }}
     steps:
       - name: Código de playus
+        id: codigo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: niniworldchampionship/playus
@@ -91,15 +90,46 @@ jobs:
         if: steps.decidir.outputs.construir == 'true'
         run: uv sync --frozen --no-dev
 
+      # Los datos de la vez anterior (Drive va fichero a fichero: bajar los ~1.000 tardaba 95 s): rclone solo baja lo
+      # que ha cambiado (tamaño o fecha) y borra lo que ya no está en Drive
+      - name: Caché de los datos
+        if: steps.decidir.outputs.construir == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: data
+          key: datos-${{ github.run_id }}
+          restore-keys: datos-
+
       - name: Bajar los datos de Drive
         if: steps.decidir.outputs.construir == 'true'
         run: |
-          rclone copy "$DATOS" data --transfers 16 --fast-list --exclude "/output/**"
+          rclone sync "$DATOS" data --transfers 16 --checkers 16 --fast-list --exclude "/output/**"
           rm -f ~/.config/rclone/rclone.conf  # el token de Drive no hace falta para construir
           test -f data/estado/config.json
 
+      - name: Clave diaria para la caché
+        id: cache_fecha
+        if: steps.decidir.outputs.construir == 'true'
+        run: echo "fecha=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Caché de la web
+        if: steps.decidir.outputs.construir == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .cache_web
+          key: web-cache-${{ steps.codigo.outputs.commit }}-${{ steps.cache_fecha.outputs.fecha }}-${{ hashFiles('data/estado/**', 'data/processed/**', 'data/maestros/**', 'data/assets/**', 'uv.lock') }}
+          restore-keys: |
+            web-cache-${{ steps.codigo.outputs.commit }}-
+            web-cache-
+
       - name: Construir la web
         if: steps.decidir.outputs.construir == 'true'
+        env:
+          # numpy con un solo hilo: sus hilos se pisan en matrices pequeñas (medido: 20 % menos de tiempo y 6 veces
+          # menos CPU, con y sin caché)
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: uv run python -m playus web --actualizar
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0

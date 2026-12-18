@@ -70,8 +70,32 @@ jobs:
             echo "seguir=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Código de playus
+      - name: rclone y comprobación temprana de cron
+        id: comprobar
         if: steps.hora.outputs.seguir == 'true'
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
+          COMANDO: ${{ inputs.comando || 'cron' }}
+        run: |
+          # rclone en versión fija, comprobada con su sha256 (ve el token de Drive: nunca el script de instalación sin fijar)
+          curl -fsSL -o /tmp/rclone.zip https://github.com/rclone/rclone/releases/download/v1.75.2/rclone-v1.75.2-linux-amd64.zip
+          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  /tmp/rclone.zip" | sha256sum -c --quiet
+          unzip -q -j /tmp/rclone.zip "*/rclone" -d /tmp/rclone && sudo install -m 755 /tmp/rclone/rclone /usr/local/bin/rclone
+          mkdir -p ~/.config/rclone
+          (umask 077 && printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf)
+          if [ "$COMANDO" = cron ]; then
+            hoy=$(date +%Y-%m-%d)
+            ultima=$(rclone cat "$REMOTO/data/estado/cron_state.txt" 2>/dev/null | tr -d '[:space:]' || true)
+            if [ "$ultima" = "$hoy" ]; then
+              echo "El pipeline ya se ejecutó hoy ($hoy). Nada que hacer."
+              echo "seguir=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "seguir=true" >> "$GITHUB_OUTPUT"
+
+      - name: Código de playus
+        if: steps.comprobar.outputs.seguir == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: niniworldchampionship/playus
@@ -80,58 +104,60 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-        if: steps.hora.outputs.seguir == 'true'
+        if: steps.comprobar.outputs.seguir == 'true'
         with:
           version: "0.12.1"
           enable-cache: true
 
       - name: Caché de Firefox (Playwright)
-        if: steps.hora.outputs.seguir == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        if: steps.comprobar.outputs.seguir == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0 (node24; la v4 usaba Node 20, obsoleto)
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ hashFiles('uv.lock') }}
 
       - name: Dependencias
-        if: steps.hora.outputs.seguir == 'true'
+        if: steps.comprobar.outputs.seguir == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq fonts-noto-core fonts-noto-color-emoji
-          # rclone en versión fija, comprobada con su sha256 (ve el token de Drive: nunca el script de instalación sin fijar)
-          curl -fsSL -o /tmp/rclone.zip https://github.com/rclone/rclone/releases/download/v1.75.2/rclone-v1.75.2-linux-amd64.zip
-          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  /tmp/rclone.zip" | sha256sum -c --quiet
-          unzip -q -j /tmp/rclone.zip "*/rclone" -d /tmp/rclone && sudo install -m 755 /tmp/rclone/rclone /usr/local/bin/rclone
           uv sync --frozen
           uv run playwright install --with-deps firefox
 
       - name: Credenciales
-        if: steps.hora.outputs.seguir == 'true'
+        if: steps.comprobar.outputs.seguir == 'true'
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
-          RCLONE_CONF: ${{ secrets.RCLONE_PIPELINE }}
         run: |
           (umask 077 && printf '%s\n' "$ENV_FILE" > .env)
-          mkdir -p ~/.config/rclone
-          (umask 077 && printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf)
 
       - name: Bajar data/ de Drive
         id: bajar
-        if: steps.hora.outputs.seguir == 'true'
+        if: steps.comprobar.outputs.seguir == 'true'
         run: |
-          rclone copy "$REMOTO/data" data --transfers 16 --fast-list
+          rclone copy "$REMOTO/data" data --transfers 16 --fast-list --exclude "/output/**"
           test -f data/estado/config.json  # sin estado no se sigue (ni se sube nada luego)
+          temporada=$(python3 -c 'import json; print(json.load(open("data/estado/config.json"))["season"])')
+          # Solo se bajan las imágenes de la temporada actual (y la siguiente por si hoy cierra) y global/
+          rclone copy "$REMOTO/data/output" data/output --transfers 16 --fast-list \
+            --include "/season_${temporada}/**" \
+            --include "/season_$((temporada + 1))/**" \
+            --include "/global/**"
 
       - name: Ejecutar
-        if: steps.hora.outputs.seguir == 'true'
+        if: steps.comprobar.outputs.seguir == 'true'
         env:
           COMANDO: ${{ inputs.comando || 'cron' }}
-        run: eval "uv run python -m playus $COMANDO"
+        run: |
+          uv run python -c 'import os, shlex, subprocess, sys; sys.exit(subprocess.call([sys.executable, "-m", "playus", *shlex.split(os.environ["COMANDO"])]))'
 
       - name: Subir data/ a Drive
         if: always() && steps.bajar.outcome == 'success'
         run: |
-          # Las imágenes se regeneran en un momento: se sobrescriben sin guardar copia
-          rclone sync data/output "$REMOTO/data/output" --transfers 16 --fast-list
+          # copy (no sync) en output/ para no borrar nunca las temporadas históricas que no se bajaron
+          if [ -d data/output ]; then
+            rclone copy data/output "$REMOTO/data/output" --transfers 16 --fast-list
+          fi
           # Del resto, lo que se borra o se sobrescribe va a historial/ (se guarda 14 días)
           rclone sync data "$REMOTO/data" --transfers 16 --fast-list --exclude "/output/**" \
             --backup-dir "$REMOTO/historial/$(date +%Y-%m-%d_%H%M)"
@@ -143,7 +169,7 @@ jobs:
       - name: Avisar a la web
         # La web (este mismo repo) se reconstruye ya, sin esperar a su comprobación de cada media hora, y solo si
         # los datos de Drive han cambiado. Si falla no pasa nada: la web sigue con sus comprobaciones.
-        if: success() && steps.hora.outputs.seguir == 'true'
+        if: success() && steps.comprobar.outputs.seguir == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -152,6 +178,7 @@ jobs:
       - name: Avisar del fallo por Telegram
         if: failure()
         run: |
+          [ -f .env ] || exit 0
           set -a; . ./.env; set +a
           curl -s "https://api.telegram.org/bot${API_HTTP_TELEGRAM}/sendMessage" \
             -d chat_id="$TELEGRAM_CHAT_ID" \
