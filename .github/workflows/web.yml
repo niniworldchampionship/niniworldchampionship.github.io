@@ -13,10 +13,12 @@ on:
     # Las mismas expresiones que playus.web.despliegue (que decide si hace falta construir)
     - cron: "10 1 * * *"       # 01:10 UTC, justo después de cerrar el juego: la web provisional del día
     - cron: "40 1 * * *"       # de red: solo si la de las 01:10 no ha publicado
-    # Comprobaciones cada 10 min (salvo de 01:00 a 02:00 UTC, la noche): solo si hay código nuevo en master (sin
-    # contar docs ni pruebas), si la API ha sacado un documento nuevo (uno cada hora, a los :10: el juego en curso) o
-    # si los datos de Drive han cambiado. Una que no construye tarda ~30 s y en un repo público no cuesta nada
-    - cron: "*/10 0,2-23 * * *"
+    # Comprobación una vez por hora, a los :15 (salvo a la 01, la noche): la API saca un documento nuevo cada hora
+    # (su generatedAt, a los :10:13-:10:33, con el juego en curso; su CDN lo puede servir viejo un par de minutos
+    # más) y comprobar más a menudo no veía nada nuevo 5 de cada 6 veces. Construye solo si eso ha cambiado, si hay
+    # código nuevo en master (sin contar docs ni pruebas) o si los datos de Drive han cambiado. El código nuevo no
+    # espera: scripts/agentes.sh fusionar lanza esta misma comprobación al publicar master (solo_si_cambia)
+    - cron: "15 0,2-23 * * *"
   workflow_dispatch:
     inputs:
       rama:
@@ -24,7 +26,7 @@ on:
         default: master
         required: true
       solo_si_cambia:
-        description: Solo si la API o los datos de Drive han cambiado (así la lanza el pipeline de playus al terminar)
+        description: Solo si el código, la API o los datos de Drive han cambiado (así la lanza el pipeline de playus al terminar)
         type: boolean
         default: false
       cron:

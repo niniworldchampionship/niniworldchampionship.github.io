@@ -167,8 +167,8 @@ jobs:
           done
 
       - name: Avisar a la web
-        # La web (este mismo repo) se reconstruye ya, sin esperar a su comprobación de cada media hora, y solo si
-        # los datos de Drive han cambiado. Si falla no pasa nada: la web sigue con sus comprobaciones.
+        # La web (este mismo repo) se reconstruye ya, sin esperar a su comprobación de cada hora, y solo si
+        # el código, la API o los datos de Drive han cambiado. Si falla no pasa nada: la web sigue con sus comprobaciones.
         if: success() && steps.comprobar.outputs.seguir == 'true'
         continue-on-error: true
         env:
